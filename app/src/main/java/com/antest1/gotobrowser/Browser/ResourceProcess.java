@@ -18,6 +18,8 @@ import com.antest1.gotobrowser.Helpers.VersionDatabase;
 import com.antest1.gotobrowser.R;
 import com.antest1.gotobrowser.Subtitle.SubtitleData;
 import com.antest1.gotobrowser.Subtitle.SubtitleProviderUtils;
+import com.antest1.gotobrowser.Helpers.chs.ChsConfig;
+import com.antest1.gotobrowser.Helpers.chs.ChsHackResolver;
 import com.antest1.gotobrowser.ui.component.DialogButton;
 import com.antest1.gotobrowser.ui.component.MessageDialog;
 
@@ -221,7 +223,10 @@ public class ResourceProcess {
         if (url.contains(GADGET_OSAPI_IFR)) return getGadgetIfrPage(url);
         if (url.contains("tweenjs.min.js")) return getTweenJs();
         if (url.contains("gadget_html5/script/rollover.js")) return getMuteInjectedRolloverJs();
-        if (url.contains("html/maintenance.png")) return getMaintenanceFiles(true);
+        if (url.contains("html/maintenance.png")) {
+            activity.getLoadingTracker().onMaintenanceScreen();
+            return getMaintenanceFiles(true);
+        }
         if (resource_type == 0) return null;
         if (url.contains("ooi_moe_")) return null;
 
@@ -258,7 +263,9 @@ public class ResourceProcess {
                     if (is_audio) return processAudioFile(requestInfo, resource_type);
                     if (is_css) return processStylesheet(requestInfo);
                     if (is_font) {
-                        if (sharedPref.getBoolean(PREF_FONT_PREFETCH, true) && !KenPatcher.isPatcherEnabled()) {
+                        if (sharedPref.getBoolean(PREF_FONT_PREFETCH, true)
+                                && !KenPatcher.isPatcherEnabled()
+                                && !ChsConfig.INSTANCE.isPatcherEnabled()) {
                             return getFontFile(filename);
                         } else {
                             return processFontFile(requestInfo);
@@ -353,6 +360,8 @@ public class ResourceProcess {
     }
 
     private WebResourceResponse processImageDataResource(ResourceRequestInfo requestInfo, int resource_type) {
+        WebResourceResponse chsHack = ChsHackResolver.resolveWebResponse(context, requestInfo.path);
+        if (chsHack != null) return chsHack;
         File file = new File(requestInfo.outputPath);
         int status = downloadResourceIfMissing(requestInfo, file);
         if (status == RESOURCE_FAILED) return promptForRetry(requestInfo, resource_type);
@@ -573,6 +582,8 @@ public class ResourceProcess {
     }
 
     private WebResourceResponse processFontFile(ResourceRequestInfo requestInfo) throws IOException {
+        WebResourceResponse chsHack = ChsHackResolver.resolveWebResponse(context, requestInfo.path);
+        if (chsHack != null) return chsHack;
         File file = new File(requestInfo.outputPath);
         downloadResourceIfMissing(requestInfo, file);
         if (!file.exists()) return null; // let the WebView fetch it itself
@@ -639,7 +650,11 @@ public class ResourceProcess {
 
     private WebResourceResponse getMaintenanceFiles(boolean is_image) {
         try {
-            if (is_image) return new WebResourceResponse("image/png", "utf-8", context.getAssets().open("maintenance.png"));
+            if (is_image) {
+                WebResourceResponse chsHack = ChsHackResolver.resolveWebResponse(context, "/kcs/html/maintenance.png");
+                if (chsHack != null) return chsHack;
+                return new WebResourceResponse("image/png", "utf-8", context.getAssets().open("maintenance.png"));
+            }
             else return new WebResourceResponse("text/html", "utf-8", context.getAssets().open("maintenance.html"));
         } catch (IOException e) { return null; }
     }
@@ -654,7 +669,7 @@ public class ResourceProcess {
             activity.runOnUiThread(() -> {
                 clearSubHandler.removeCallbacks(clearSubtitle);
                 if (activity.isSubtitleAvailable()) {
-                    subtitle_text = subtitle_text.replace("<br>", "\n").replace("<br />", "\n");
+                    subtitle_text = SubtitleData.toDisplayText(subtitle_text);
                 } else {
                     subtitle_text = context.getString(R.string.no_subtitle_file);
                 }

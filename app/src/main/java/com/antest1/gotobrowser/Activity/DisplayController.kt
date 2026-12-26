@@ -1,7 +1,9 @@
 package com.antest1.gotobrowser.Activity
 
+import android.app.Activity
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -16,9 +18,28 @@ import com.antest1.gotobrowser.Constants.*
 import com.antest1.gotobrowser.R
 import kotlin.math.abs
 
+/**
+ * In a freeform (pop-up) window. The windowing mode is not public API, but the configuration
+ * prints it from Android 9; on older versions a freeform window counts as split screen.
+ */
+private val Activity.isInFreeformWindow: Boolean
+    get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            resources.configuration.toString().contains("mWindowingMode=freeform")
+
+/**
+ * In split screen, where the app cannot rotate the display. A fixed orientation there only
+ * letterboxes the app inside its window, and some systems also stop the split from being
+ * resized, so no orientation is requested then. Freeform windows keep the request: some
+ * systems shape the window after it, and open it in portrait without it. PiP keeps it too,
+ * so that expanding it goes straight back to landscape.
+ */
+private val Activity.isInSplitScreen: Boolean
+    get() = isInMultiWindowMode && !isInPictureInPictureMode && !isInFreeformWindow
+
 class DisplayController(
     private val activity: BrowserActivity,
-    private val mContentView: WebView,
+    /** The game WebView, created after this controller (see BrowserActivity.onCreate). */
+    private val contentView: () -> WebView?,
     /** Divider margin (dp) to keep above and below the game. */
     private val onMultiwinMarginChanged: (topDp: Int, bottomDp: Int) -> Unit
 ) {
@@ -52,8 +73,87 @@ class DisplayController(
         }
     }
 
-    fun updateOrientationLock() {
-        val isLockMode = activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_LOCKMODE, false)
+    /** Whether the orientation request is currently dropped (see [isInSplitScreen]). */
+    private var orientationReleased = activity.isInSplitScreen
+
+    /** Last seen [isInFreeformWindow], to notice moves between split screen and freeform. */
+    private var inFreeform = activity.isInFreeformWindow
+
+    /**
+     * Moving between split screen and a freeform window changes neither the multi-window nor
+     * the PiP mode, only the configuration, so the window mode is checked again from there.
+     */
+    fun onConfigurationChanged() {
+        val freeform = activity.isInFreeformWindow
+        if (freeform == inFreeform) return
+        inFreeform = freeform
+        onWindowModeChanged()
+    }
+
+    /**
+     * The request dropped on entering split screen, put back as it was on leaving, so a locked
+     * reverse landscape is not recomputed from the rotation at that moment. Null when there is
+     * nothing to put back (started in split screen, or the settings changed meanwhile).
+     */
+    private var heldOrientation: Int? = null
+
+    /**
+     * Drops or restores the orientation request when the window enters or leaves split screen.
+     * Other mode changes, like going in and out of PiP, leave the current request alone.
+     */
+    fun onWindowModeChanged() {
+        val split = activity.isInSplitScreen
+        if (split == orientationReleased) return
+        val held = heldOrientation
+        when {
+            split -> {
+                heldOrientation = activity.requestedOrientation
+                orientationReleased = true
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
+            held != null -> {
+                heldOrientation = null
+                orientationReleased = false
+                activity.requestedOrientation = held
+            }
+            else -> requestOrientationThenLock()
+        }
+    }
+
+    /** Set while a saved lock waits for the window to settle (see [requestOrientationThenLock]). */
+    private var lockPending = false
+
+    /**
+     * Requests the orientation without the saved lock first, and locks once the window has
+     * settled into it (see [onOrientationSettled]). Locking right away would lock to the
+     * rotation the launcher or the split screen left behind, not the side the device is held at.
+     */
+    fun requestOrientationThenLock() {
+        updateOrientationLock(applyLock = false)
+        lockPending = !orientationReleased &&
+                activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_LOCKMODE, false)
+    }
+
+    /**
+     * Applies a pending lock. Called when the window gains focus or its configuration changes;
+     * with landscape on, it waits until the window is actually in landscape.
+     */
+    fun onOrientationSettled() {
+        if (!lockPending) return
+        val landscape = activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_LANDSCAPE, true)
+        if (landscape && activity.resources.configuration.orientation != Configuration.ORIENTATION_LANDSCAPE) return
+        updateOrientationLock()
+    }
+
+    fun updateOrientationLock(applyLock: Boolean = true) {
+        lockPending = false
+        heldOrientation = null
+        orientationReleased = activity.isInSplitScreen
+        if (orientationReleased) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            return
+        }
+        val isLockMode = applyLock && activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_LOCKMODE, false)
         if (activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_LANDSCAPE, true)) {
             activity.requestedOrientation = if (isLockMode) {
                 val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -75,10 +175,11 @@ class DisplayController(
     }
 
     fun applyKeyboardSetting() {
+        val view = contentView() ?: return
         val enabled = activity.getSharedPreferences("shared_pref", 0).getBoolean(PREF_KEYBOARD, true)
-        mContentView.isFocusableInTouchMode = enabled
-        mContentView.isFocusable = enabled
-        mContentView.descendantFocusability =
+        view.isFocusableInTouchMode = enabled
+        view.isFocusable = enabled
+        view.descendantFocusability =
             if (enabled) ViewGroup.FOCUS_AFTER_DESCENDANTS else ViewGroup.FOCUS_BLOCK_DESCENDANTS
     }
 

@@ -2,6 +2,7 @@ package com.antest1.gotobrowser.Helpers;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
@@ -64,7 +65,6 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
-import java.util.Objects;
 import java.util.TimeZone;
 import java.util.concurrent.ExecutorService;
 import java.util.regex.Matcher;
@@ -110,6 +110,21 @@ public class KcUtils {
 
     public static void showToast(Context context, int resource_id) {
         Toast.makeText(context, context.getString(resource_id), Toast.LENGTH_LONG).show();
+    }
+
+    public static boolean openLink(Context context, String url) {
+        return openLink(context, new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+    }
+
+    /** Opens a link, or tells the user when no installed app can (e.g. no browser). */
+    public static boolean openLink(Context context, Intent intent) {
+        try {
+            context.startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException e) {
+            showToast(context, R.string.no_app_to_open_link);
+            return false;
+        }
     }
 
     public static void showToastShort(Context context, String message) {
@@ -227,9 +242,11 @@ public class KcUtils {
     }
 
     public static void deleteRecursive(File fileOrDirectory) {
-        if (fileOrDirectory.isDirectory())
-            for (File child : Objects.requireNonNull(fileOrDirectory.listFiles()))
-                deleteRecursive(child);
+        // listFiles() is null when the folder can't be read or is already gone.
+        File[] children = fileOrDirectory.isDirectory() ? fileOrDirectory.listFiles() : null;
+        if (children != null) {
+            for (File child : children) deleteRecursive(child);
+        }
 
         fileOrDirectory.delete();
     }
@@ -619,7 +636,7 @@ public class KcUtils {
                 new DialogButton(ac.getString(R.string.action_ok), () -> {
                     Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(latest_file));
                     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ac.startActivity(intent);
+                    if (!openLink(ac, intent)) return;
                     // The sheet stays open behind the dialog, so tell it
                     // to close now that the user is leaving to download.
                     if (onMessage != null) onMessage.onMessage(null);
@@ -640,20 +657,30 @@ public class KcUtils {
             byte[] decodedString = Base64.decode(image, Base64.DEFAULT);
             Bitmap decodedImage = BitmapFactory.decodeByteArray(
                     decodedString, 0, decodedString.length);
-            Uri fileUri;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                fileUri = writeImageFile(context, filename, decodedImage);
-            } else {
-                fileUri = writeImageFileOld(context, filename, decodedImage);
+            Uri fileUri = saveScreenshot(context, filename, decodedImage);
+            if (fileUri == null) {
+                activity.runOnUiThread(activity::showScreenshotSaveFailure);
+                return;
             }
 
-            if (fileUri != null) {
-                Log.e("GOTO-DURL-P", "Path: " + fileUri);
-                Log.e("GOTO-DURL-P", "Image Size: " +
-                        decodedImage.getWidth() + "x" + decodedImage.getHeight());
-            }
+            Log.e("GOTO-DURL-P", "Path: " + fileUri);
+            Log.e("GOTO-DURL-P", "Image Size: " +
+                    decodedImage.getWidth() + "x" + decodedImage.getHeight());
             activity.runOnUiThread(() -> activity.showScreenshotNotification(decodedImage, fileUri));
         });
+    }
+
+    private static Uri saveScreenshot(Context context, String filename, Bitmap bitmap) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return writeImageFile(context, filename, bitmap);
+            } else {
+                return writeImageFileOld(context, filename, bitmap);
+            }
+        } catch (Exception e) {
+            Log.e("GOTO-DURL-P", "Failed to save the screenshot", e);
+            return null;
+        }
     }
 
     public static Uri writeImageFile(Context context, String filename, Bitmap bitmap) {
@@ -714,6 +741,7 @@ public class KcUtils {
             fos.close();
         } catch (Exception e) {
             e.printStackTrace();
+            return null;
         }
 
         ContentValues values = new ContentValues();
