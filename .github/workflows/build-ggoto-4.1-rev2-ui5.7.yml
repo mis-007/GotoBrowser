@@ -1,0 +1,124 @@
+name: Ggotobrowser 4.1-rev2 UI5.7
+
+on:
+  workflow_dispatch:
+    inputs:
+      mirrors:
+        description: 'Use Maven mirrors first (helps with Maven Central HTTP 429)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: repo
+
+      - name: Prepare the modified 4.1-rev2 source
+        shell: bash
+        env:
+          USE_MIRRORS: ${{ inputs.mirrors }}
+        run: |
+          set -euo pipefail
+          pack=repo/Ggoto_41rev2_UI5.7_GitHubPack.zip
+          if [[ -f "$pack" ]]; then
+            mkdir project
+            unzip -q "$pack" -d project
+          elif [[ -f repo/tools/ggoto/port.test.cjs && -f repo/app/build.gradle ]]; then
+            mv repo project
+          else
+            echo "::error::Upload Ggoto_41rev2_UI5.7_GitHubPack.zip to the repository root, or commit the unpacked source tree."
+            exit 1
+          fi
+          cd project
+          chmod +x gradlew
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          f = Path("app/build.gradle")
+          s = f.read_text()
+          assert 'applicationId "com.antest1.gotobrowser"' in s
+          assert s.count('versionCode 58000000') == 1
+          assert s.count('versionName "4.1-rev2-GGOTO-UI5.7"') == 1
+          number = int(os.environ["GITHUB_RUN_NUMBER"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          code = 58000000 + number * 100 + attempt
+          assert 58000000 < code <= 2100000000
+          s = s.replace('versionCode 58000000', f'versionCode {code}')
+          s = s.replace('versionName "4.1-rev2-GGOTO-UI5.7"', f'versionName "4.1-rev2-GGOTO-UI5.7.{code}"')
+          f.write_text(s)
+          print("versionCode", code)
+          if os.environ.get("USE_MIRRORS") == "true":
+              root = Path("build.gradle")
+              build = root.read_text()
+              line = "        mavenCentral()"
+              assert build.count(line) == 2
+              repos = ["https://maven.aliyun.com/repository/central", "https://repo.huaweicloud.com/repository/maven/"]
+              mirrors = "".join("        maven { url '" + u + "' }\n" for u in repos)
+              root.write_text(build.replace(line, mirrors + line))
+          PY
+          node tools/ggoto/port.test.cjs
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            project/**/*.gradle*
+            project/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f "$ANDROID_HOME/platforms/android-36/android.jar" || ! -x "$ANDROID_HOME/build-tools/35.0.0/apksigner" ]]; then
+            sdkmanager "platforms;android-36" "build-tools;35.0.0"
+          fi
+
+      - name: Restore existing GGoto debug signing identity when configured
+        shell: bash
+        env:
+          GGOTO_DEBUG_KEYSTORE_B64: ${{ secrets.GGOTO_DEBUG_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${GGOTO_DEBUG_KEYSTORE_B64:-}" ]]; then
+            umask 077
+            mkdir -p "$HOME/.android"
+            printf '%s' "$GGOTO_DEBUG_KEYSTORE_B64" | base64 --decode > "$HOME/.android/debug.keystore"
+            echo "Using configured debug signing identity."
+          else
+            echo "::warning::No fixed debug key configured. A new signature cannot update an installation signed by another key."
+          fi
+
+      - name: Assemble and verify
+        working-directory: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew --no-daemon --max-workers=2 :app:assembleDebug --stacktrace; then
+              break
+            fi
+            if [[ "$attempt" = 3 ]]; then exit 1; fi
+            sleep $((attempt * 30))
+          done
+          files=(app/build/outputs/apk/debug/*.apk)
+          test -s "${files[0]}"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "${files[0]}"
+          sha256sum "${files[0]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Ggotobrowser-4.1-rev2-UI5.7-APK
+          path: project/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
